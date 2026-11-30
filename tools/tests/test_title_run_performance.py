@@ -297,6 +297,38 @@ class PerformanceRunTests(PerformanceFixture, unittest.TestCase):
         constructor.assert_not_called()
         self.assertTrue(all(call.args[3] is self.console for call in phase.call_args_list))
 
+    def test_warmup_runs_restart_with_same_cache_before_capture(self):
+        with mock.patch.object(self.runner, "performance_phase",
+                               side_effect=[{"state": "completed"}, {"state": "completed", "seconds": 7}, {"state": "complete"}]) as phase:
+            result = self.runner.run_performance_title(self.executable, self.work, self.capture[0], 5, {},
+                                                       "frames", (2, 5), "owned scene", 2, "PPSA00001", "01.000.000",
+                                                       console=self.console, warmup_runs=2)
+        self.assertEqual(phase.call_count, 3)
+        first, second, capture = [call.args for call in phase.call_args_list]
+        self.assertEqual(first, second)
+        for warm in (first, second):
+            self.assertEqual(warm[4], 2)
+            self.assertNotIn("APS5_TRACE_FRAMES", warm[2])
+            self.assertEqual(warm[2]["MESA_SHADER_CACHE_DIR"], capture[2]["MESA_SHADER_CACHE_DIR"])
+            self.assertEqual(len(warm), 6)
+        self.assertEqual(capture[6], self.capture)
+        self.assertEqual(result["state"], "complete")
+        self.assertEqual(result["warmup_runs"], 2)
+        self.assertEqual(result["warmup"]["seconds"], 7)
+        self.assertTrue(result["cache"]["retained_across_restart"])
+
+    def test_failed_warmup_run_stops_before_later_warmups_and_capture(self):
+        with mock.patch.object(self.runner, "performance_phase",
+                               side_effect=[{"state": "completed"}, {"state": "failed", "exit_code": 9}]) as phase:
+            result = self.runner.run_performance_title(self.executable, self.work, self.capture[0], 5, {},
+                                                       "frames", (2, 5), "owned scene", 2, "PPSA00001",
+                                                       console=self.console, warmup_runs=3)
+        self.assertEqual(phase.call_count, 2)
+        self.assertEqual(result["state"], "incomplete")
+        self.assertEqual(result["warmup_runs"], 2)
+        self.assertEqual(result["warmup"]["exit_code"], 9)
+        self.assertFalse(result["cache"]["retained_across_restart"])
+
     def test_failed_warmup_never_starts_capture(self):
         console = mock.MagicMock()
         console.__enter__.return_value = self.console
@@ -361,7 +393,9 @@ class PerformanceArgumentTests(PerformanceFixture, unittest.TestCase):
         cases = (["--profile", "performance", "--scene", "scene"],
                  ["--profile", "performance", "--trace-frames", "2:5"],
                  ["--profile", "performance", "--trace-frames", "2:5", "--scene", " "],
-                 ["--profile", "performance", "--trace-frames", "2:5", "--trace-seconds", "1:1", "--scene", "scene"])
+                 ["--profile", "performance", "--trace-frames", "2:5", "--trace-seconds", "1:1", "--scene", "scene"],
+                 ["--profile", "performance", "--trace-frames", "2:5", "--scene", "scene", "--warmup-runs", "0"],
+                 ["--profile", "performance", "--trace-frames", "2:5", "--scene", "scene", "--warmup-runs", "11"])
         for extra in cases:
             with self.subTest(extra=extra), mock.patch.object(self.runner, "discover") as discover, \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
@@ -380,7 +414,7 @@ class PerformanceArgumentTests(PerformanceFixture, unittest.TestCase):
             discover.assert_not_called()
 
     def test_smoke_default_rejects_performance_options(self):
-        for extra in (["--trace-frames", "2:5"], ["--scene", "scene"], ["--warmup-seconds", "2"]):
+        for extra in (["--trace-frames", "2:5"], ["--scene", "scene"], ["--warmup-seconds", "2"], ["--warmup-runs", "2"]):
             with self.subTest(extra=extra), mock.patch.object(self.runner, "discover") as discover, \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
                 self.runner.main(["--games", str(self.root), *extra])
@@ -390,12 +424,13 @@ class PerformanceArgumentTests(PerformanceFixture, unittest.TestCase):
     def test_window_parse_and_warmup_default(self):
         for frames, seconds, kind, window in (("0002:0005", None, "frames", (2, 5)), (None, "1:2", "seconds", (1, 2))):
             args = argparse.Namespace(profile="performance", trace_frames=frames, trace_seconds=seconds,
-                                      scene="scene", warmup_seconds=None, compare=None, json=False, smoke=False,
-                                      ids=["PPSA00001"])
+                                      scene="scene", warmup_seconds=None, warmup_runs=None, compare=None, json=False,
+                                      smoke=False, ids=["PPSA00001"])
             self.runner.validate_performance_args(argparse.ArgumentParser(), args)
             self.assertEqual(args.capture_kind, kind)
             self.assertEqual(args.capture_window, window)
             self.assertEqual(args.warmup_seconds, 60)
+            self.assertEqual(args.warmup_runs, 1)
 
 
 class PerformanceMainTests(PerformanceFixture, unittest.TestCase):
@@ -421,6 +456,10 @@ class PerformanceMainTests(PerformanceFixture, unittest.TestCase):
         default = run_main(self.runner, self.root / "default", ["--profile", "performance", "--trace-frames", "2:5", "--scene", "scene"], runs=None)
         default["performance"].assert_called_once()
         self.assertEqual(default["summary"]["runs"], 1)
+        self.assertEqual(default["performance"].call_args.kwargs["warmup_runs"], 1)
+        twice = run_main(self.runner, self.root / "twice", ["--profile", "performance", "--trace-frames", "2:5", "--scene", "scene",
+                                                            "--warmup-runs", "2"], runs=None)
+        self.assertEqual(twice["performance"].call_args.kwargs["warmup_runs"], 2)
 
     def test_failed_relink_cannot_be_complete(self):
         result = run_main(self.runner, self.root, ["--profile", "performance", "--trace-frames", "2:5", "--scene", "scene"], relink=False)

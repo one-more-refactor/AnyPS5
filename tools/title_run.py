@@ -32,6 +32,7 @@ FILE_ROOTS = ("app0", "data", "download0")
 FIXED_BASE_FLAGS = {"windows": "--windows-fixed-base", "linux": "--linux-fixed-base"}
 PAD_FIELDS = {"events", "after_s", "repeat", "gap_ms"}
 PAD_AFTER_SECONDS = 5
+MAX_WARMUP_RUNS = 10
 REPORT_FILE = "anyps5-report.json"
 FRAME_PERCENTILES = ("p50", "p90", "p99")
 SHADER_COUNTS = ("compiled", "failed", "cacheHits")
@@ -1305,7 +1306,7 @@ def performance_phase(executable, work, env, console, seconds, pad=None, capture
 
 
 def run_performance_title(executable, work, run_dir, seconds, extra_env, window_kind, window,
-                          scene, warmup_seconds, title_id, content_version=None, pad=None, console=None):
+                          scene, warmup_seconds, title_id, content_version=None, pad=None, console=None, warmup_runs=1):
     import performance_capture
     from performance_console import InteractiveConsole
 
@@ -1328,14 +1329,18 @@ def run_performance_title(executable, work, run_dir, seconds, extra_env, window_
         with contextlib.ExitStack() as resources:
             if console is None:
                 console = resources.enter_context(InteractiveConsole())
-            warmed = performance_phase(executable, work, warmup_env, console, warmup_seconds, pad)
-            if warmed["state"] == "failed":
+            warmups = []
+            for _ in range(warmup_runs):
+                warmups.append(performance_phase(executable, work, warmup_env, console, warmup_seconds, pad))
+                if warmups[-1]["state"] == "failed":
+                    break
+            if warmups[-1]["state"] == "failed":
                 result = {"state": "incomplete", "reason": "warm-up failed", "warnings": []}
             else:
                 restarted = True
                 result = performance_phase(executable, work, env, console, seconds, pad,
                                            (run_dir, window_kind, window, title_id, content_version))
-            result.update(console=console.provenance, warmup=warmed)
+            result.update(console=console.provenance, warmup=warmups[-1], warmup_runs=len(warmups))
     except BaseException as error:
         result = {"state": "incomplete", "reason": "interrupted" if isinstance(error, KeyboardInterrupt)
                   else "capture failed: " + type(error).__name__}
@@ -1353,8 +1358,8 @@ def validate_performance_args(parser, args):
 
     window = args.trace_frames or args.trace_seconds
     if args.profile != "performance":
-        if window or args.scene is not None or args.warmup_seconds is not None:
-            parser.error("capture windows, --scene and --warmup-seconds require --profile performance")
+        if window or args.scene is not None or args.warmup_seconds is not None or args.warmup_runs is not None:
+            parser.error("capture windows, --scene, --warmup-seconds and --warmup-runs require --profile performance")
         return
     if not window:
         parser.error("--profile performance requires --trace-frames or --trace-seconds")
@@ -1370,6 +1375,9 @@ def validate_performance_args(parser, args):
         parser.error(str(error))
     args.capture_kind = "frames" if args.trace_frames else "seconds"
     args.warmup_seconds = args.warmup_seconds or 60
+    if args.warmup_runs is not None and args.warmup_runs > MAX_WARMUP_RUNS:
+        parser.error(f"--warmup-runs accepts at most {MAX_WARMUP_RUNS}")
+    args.warmup_runs = args.warmup_runs or 1
 
 
 def source_root(build):
@@ -1528,6 +1536,8 @@ def run_cli(argv, capture_resources):
     windows.add_argument("--trace-seconds", metavar="START:LENGTH")
     parser.add_argument("--scene", help="operator description of the scene used for warm-up and capture")
     parser.add_argument("--warmup-seconds", type=positive, help="warm-up duration before each capture (default: 60)")
+    parser.add_argument("--warmup-runs", type=positive,
+                        help=f"warm-up runs before each capture, each a restart with the same caches (default: 1, at most {MAX_WARMUP_RUNS})")
     args = parser.parse_args(argv)
     validate_performance_args(parser, args)
     args.ids = list(dict.fromkeys(args.ids))
@@ -1632,7 +1642,8 @@ def run_cli(argv, capture_resources):
                         capture_console = capture_resources.enter_context(InteractiveConsole())
                     result = run_performance_title(executable, work, output / title_id / f"run{number}", seconds,
                         entry.get("env", {}), args.capture_kind, args.capture_window, args.scene,
-                        args.warmup_seconds, title_id, found[title_id]["version"], entry.get("pad"), console=capture_console)
+                        args.warmup_seconds, title_id, found[title_id]["version"], entry.get("pad"), console=capture_console,
+                        warmup_runs=args.warmup_runs)
                 except (OSError, RuntimeError, ValueError) as error:
                     result = {"state": "invalid", "reason": str(error), "warnings": []}
                     destination = output / title_id / f"run{number}"
